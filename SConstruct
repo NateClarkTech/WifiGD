@@ -30,6 +30,8 @@ elif env["platform"] == "macos":
             "-framework",
             "CoreWLAN",
             "-framework",
+            "CoreLocation",
+            "-framework",
             "SystemConfiguration",
             "-framework",
             "Foundation",

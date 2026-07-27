@@ -2,6 +2,7 @@
 
 #include "../../console_log.h"
 
+#import <CoreLocation/CoreLocation.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -23,6 +24,28 @@
 #include <cstring>
 #include <map>
 #include <vector>
+
+// Must be at global scope (Objective-C types cannot live inside C++ namespaces).
+@interface WifiGDLocationDelegate : NSObject <CLLocationManagerDelegate>
+@property(nonatomic, assign) BOOL finished;
+@property(nonatomic, assign) CLAuthorizationStatus final_status;
+@end
+
+@implementation WifiGDLocationDelegate
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
+	self.final_status = manager.authorizationStatus;
+	if (self.final_status != kCLAuthorizationStatusNotDetermined) {
+		self.finished = YES;
+	}
+}
+
+- (void)locationManager:(CLLocationManager *)manager didChangeAuthorizationStatus:(CLAuthorizationStatus)status {
+	self.final_status = status;
+	if (status != kCLAuthorizationStatusNotDetermined) {
+		self.finished = YES;
+	}
+}
+@end
 
 namespace wifigd {
 
@@ -265,6 +288,59 @@ CWInterface *default_wifi_interface() {
 		return nil;
 	}
 	return [client interface];
+}
+
+// CoreWLAN SSID/scan is gated by Location Services. A bare scan never registers the host
+// app in System Settings; requesting authorization via Core Location does.
+bool ensure_location_authorization_for_wifi(godot::String &error_out) {
+	if (![CLLocationManager locationServicesEnabled]) {
+		error_out =
+				"Location Services are turned off. Enable them in System Settings → Privacy & Security → Location Services, then scan again.";
+		return false;
+	}
+
+	CLLocationManager *manager = [[CLLocationManager alloc] init];
+	WifiGDLocationDelegate *delegate = [[WifiGDLocationDelegate alloc] init];
+	delegate.finished = NO;
+	delegate.final_status = manager.authorizationStatus;
+	manager.delegate = delegate;
+
+	CLAuthorizationStatus status = manager.authorizationStatus;
+	if (status == kCLAuthorizationStatusNotDetermined) {
+		log_to_console("[WifiGD] Requesting Location authorization for Wi-Fi scan/SSID.");
+		// Prefer when-in-use; on older macOS this still registers the host app for Location.
+		[manager requestWhenInUseAuthorization];
+
+		// Wait briefly for the user to answer the system prompt (scan runs on a worker thread).
+		const NSTimeInterval timeout_sec = 20.0;
+		const NSTimeInterval step = 0.05;
+		NSTimeInterval waited = 0.0;
+		while (!delegate.finished && waited < timeout_sec) {
+			[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:step]];
+			[NSThread sleepForTimeInterval:step];
+			waited += step * 2.0;
+			// Some systems update status without the delegate firing on background threads.
+			if (manager.authorizationStatus != kCLAuthorizationStatusNotDetermined) {
+				delegate.final_status = manager.authorizationStatus;
+				delegate.finished = YES;
+				break;
+			}
+		}
+		status = delegate.finished ? delegate.final_status : manager.authorizationStatus;
+	}
+
+	if (status == kCLAuthorizationStatusAuthorized || status == kCLAuthorizationStatusAuthorizedAlways) {
+		return true;
+	}
+	if (status == kCLAuthorizationStatusNotDetermined) {
+		error_out =
+				"Location permission is still pending. Allow Location for this app when prompted, or enable it in System Settings → Privacy & Security → Location Services.";
+		return false;
+	}
+
+	error_out =
+			"Location permission is required to scan Wi-Fi networks. Enable Location Services for this app in System Settings → Privacy & Security → Location Services.";
+	return false;
 }
 
 CWInterface *resolve_wifi_interface(const godot::String &adapter_id, godot::String &error_out) {
@@ -569,6 +645,12 @@ std::vector<WifiNetwork> NetworkBackendMacOS::scan_wifi_networks(const godot::St
 		return networks;
 	}
 
+	godot::String location_error;
+	if (!ensure_location_authorization_for_wifi(location_error)) {
+		set_error(location_error);
+		return networks;
+	}
+
 	NSError *error = nil;
 	NSSet<CWNetwork *> *found = [iface scanForNetworksWithName:nil includeHidden:YES error:&error];
 	if (found == nil) {
@@ -626,6 +708,12 @@ bool NetworkBackendMacOS::connect_to_wifi(
 	if (nsstring_to_godot(iface.ssid) == ssid) {
 		last_error = "";
 		return true;
+	}
+
+	godot::String location_error;
+	if (!ensure_location_authorization_for_wifi(location_error)) {
+		// Connect can still work for known networks, but finding APs needs Location.
+		log_to_console("[WifiGD] Location not authorized before connect: " + location_error);
 	}
 
 	NSError *scan_error = nil;
