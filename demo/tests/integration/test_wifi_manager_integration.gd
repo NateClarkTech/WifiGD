@@ -67,13 +67,23 @@ func test_real_scan_wifi_networks_async() -> void:
 	var message: String = params[2] if params.size() > 2 else ""
 
 	if error != OK and networks.is_empty():
+		var lower := message.to_lower()
 		if OS.get_name() == "Windows" and (
-			message.to_lower().contains("access denied")
-			or message.to_lower().contains("location")
-			or message.to_lower().contains("cached")
+			lower.contains("access denied")
+			or lower.contains("location")
+			or lower.contains("cached")
 		):
 			pending(
 				"Scan unavailable on Windows (enable Location in Settings, or use cached results): %s"
+				% message
+			)
+		elif OS.get_name() == "macOS" and (
+			lower.contains("location")
+			or lower.contains("permission")
+			or lower.contains("no wi-fi networks found")
+		):
+			pending(
+				"Scan unavailable on macOS (enable Location Services for Godot/your app): %s"
 				% message
 			)
 		else:

@@ -6,7 +6,7 @@ const ENV_WIFI_SSID := "WIFI_SSID"
 const ENV_WIFI_PASSWORD := "WIFI_PASSWORD"
 const ENV_WIFI_ADAPTER_ID := "WIFI_ADAPTER_ID"
 
-const SUPPORTED_REAL_WIFI_PLATFORMS := ["Linux", "Windows"]
+const SUPPORTED_REAL_WIFI_PLATFORMS := ["Linux", "Windows", "macOS"]
 
 
 static func is_real_wifi_platform() -> bool:
@@ -17,7 +17,7 @@ static func skip_unless_real_wifi_platform(gut) -> bool:
 	if is_real_wifi_platform():
 		return false
 	gut.pending(
-		"Real Wi-Fi tests run on Linux and Windows only (current platform: %s)." % OS.get_name()
+		"Real Wi-Fi tests run on Linux, Windows, and macOS only (current platform: %s)." % OS.get_name()
 	)
 	return true
 
@@ -32,12 +32,21 @@ static func is_connect_permission_denied(message: String) -> bool:
 			or lower.contains("location")
 			or lower.contains("administrator")
 		)
+	if OS.get_name() == "macOS":
+		return (
+			lower.contains("permission denied")
+			or lower.contains("location")
+			or lower.contains("not permitted")
+			or lower.contains("not authorized")
+		)
 	return false
 
 
 static func adapter_id_documentation() -> String:
 	if OS.get_name() == "Linux":
 		return "Linux interface name (e.g. wlan0), or empty for default"
+	if OS.get_name() == "macOS":
+		return "macOS BSD interface name (e.g. en0), or empty for default"
 	return "Windows Wi-Fi adapter GUID, or empty for default"
 
 

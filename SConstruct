@@ -23,8 +23,20 @@ elif env["platform"] == "linux":
     sources.append("src/platform/linux/network_backend_linux.cpp")
     env.ParseConfig("pkg-config --cflags --libs libnm")
 elif env["platform"] == "macos":
-    sources.append("src/platform/macos/network_backend_macos.cpp")
-    env.Append(FRAMEWORKS=["CoreWLAN", "SystemConfiguration", "Network"])
+    sources.append("src/platform/macos/network_backend_macos.mm")
+    # godot-cpp's macOS tool does not consume FRAMEWORKS; pass flags explicitly.
+    env.Append(
+        LINKFLAGS=[
+            "-framework",
+            "CoreWLAN",
+            "-framework",
+            "SystemConfiguration",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreFoundation",
+        ]
+    )
 
 library_name = "wifigd{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
 # SCons prepends SHLIBPREFIX ("lib" on Linux/macOS) to SharedLibrary outputs.

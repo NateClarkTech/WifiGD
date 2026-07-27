@@ -3,7 +3,7 @@
 Cross-platform Wi-Fi management for Godot 4 via GDExtension. Enumerate adapters, scan networks, connect, disconnect, and read connectivity — from GDScript without blocking the main thread.
 
 **Godot:** 4.3+  
-**Status:** Early development. **Windows** and **Linux** backends are functional for scan, connect, disconnect, and connectivity. macOS is not implemented yet.
+**Status:** Early development. **Windows**, **Linux**, and **macOS** backends support scan, connect, disconnect, and connectivity. Platform permission quirks still apply (see Permissions).
 
 ---
 
@@ -102,26 +102,26 @@ Platform backend status for each method. **Working** means the OS action reliabl
 
 | Function | Windows | Linux | macOS |
 |----------|---------|-------|-------|
-| `is_wifi_enabled` | **Working** | **Working** | Not implemented |
-| `set_wifi_enabled` | Partial | **Working** | Not implemented |
-| `set_wifi_enabled_async` | Partial | **Working** | Not implemented |
-| `get_wifi_radio_state` | **Working** | **Working** | Not implemented |
-| `scan_wifi_networks` | **Working** | **Working** | Not implemented |
-| `scan_wifi_networks_async` | **Working** | **Working** | Not implemented |
-| `connect_to_wifi` | **Working** | **Working** | Not implemented |
-| `connect_to_wifi_async` | **Working** | **Working** | Not implemented |
-| `disconnect_from_wifi` | **Working** | **Working** | Not implemented |
-| `disconnect_from_wifi_async` | **Working** | **Working** | Not implemented |
-| `get_network_adapters` | **Working** | **Working** | Not implemented |
-| `fetch_adapters_async` | **Working** | **Working** | Not implemented |
-| `get_connectivity_info` | **Working** | **Working** | Not implemented |
+| `is_wifi_enabled` | **Working** | **Working** | **Working** |
+| `set_wifi_enabled` | Partial | **Working** | Partial |
+| `set_wifi_enabled_async` | Partial | **Working** | Partial |
+| `get_wifi_radio_state` | **Working** | **Working** | **Working** |
+| `scan_wifi_networks` | **Working** | **Working** | Partial |
+| `scan_wifi_networks_async` | **Working** | **Working** | Partial |
+| `connect_to_wifi` | **Working** | **Working** | **Working** |
+| `connect_to_wifi_async` | **Working** | **Working** | **Working** |
+| `disconnect_from_wifi` | **Working** | **Working** | **Working** |
+| `disconnect_from_wifi_async` | **Working** | **Working** | **Working** |
+| `get_network_adapters` | **Working** | **Working** | **Working** |
+| `fetch_adapters_async` | **Working** | **Working** | **Working** |
+| `get_connectivity_info` | **Working** | **Working** | **Working** |
 | `get_last_error` | Working | Working | Working |
 
 **Windows notes:** Uses the Native Wi-Fi API (`wlanapi`). Scan waits for `wlan_notification_acm_scan_complete`; connect waits for `wlan_notification_acm_connection_complete`. Requires [Location permission](#permissions) for active scans. `set_wifi_enabled` may require running as administrator.
 
 **Linux notes:** Requires NetworkManager (libnm). Connect, disconnect, and radio toggle are gated by [polkit](#permissions). Radio toggle uses NetworkManager `WirelessEnabled` via libnm. Open and WPA2-PSK networks supported. IWD-only or ConnMan setups are not supported. Use `get_wifi_radio_state()` to inspect `permission` (`yes`, `auth`, `no`) before offering a radio switch in UI.
 
-**macOS notes:** Backend in `src/platform/macos/` is a stub.
+**macOS notes:** Uses CoreWLAN (`CWInterface`) plus `getifaddrs` / SystemConfiguration for IP, gateway, and DNS. Scan and current SSID require [Location Services](#permissions). `set_wifi_enabled` uses `-[CWInterface setPower:error:]` and may be restricted depending on system policy.
 
 ---
 
@@ -152,7 +152,13 @@ Microsoft documents this behavior in [Changes to API behavior for Wi-Fi access a
 
 ### macOS
 
-Not implemented — no permissions guidance yet.
+| Capability | Requirement |
+|------------|-------------|
+| **Scan for nearby networks** | **Location Services must be on** for Godot / your exported app. Without it, CoreWLAN often returns an empty network list (or errors) and `connected_ssid` may be blank even when associated. |
+| **Read current SSID** | Same Location requirement as scan. Connectivity still reports link/IP via interface state when SSID is hidden by privacy. |
+| **Connect / disconnect** | Uses CoreWLAN associate/disassociate. Connecting to a new network may prompt for permission or Keychain access depending on macOS version and app signing. |
+| **Toggle Wi-Fi radio** | Uses `setPower`. May fail without appropriate privileges depending on system policy. |
+| **Adapter / IP info** | Works via BSD interfaces (`getifaddrs`) and SystemConfiguration without Location. |
 
 ---
 
@@ -241,6 +247,11 @@ Returned by `get_wifi_radio_state()`. On Linux, maps to NetworkManager client pr
 | Build | Visual Studio Build Tools or MSVC |
 | Runtime | WLAN AutoConfig service, Wi-Fi adapter, Location services enabled for scan |
 
+| macOS additional | |
+|------------------|---|
+| Build | Xcode Command Line Tools / clang++ |
+| Runtime | CoreWLAN; Location Services for scan and SSID |
+
 ### Commands
 
 ```bash
@@ -289,7 +300,7 @@ Tests use [GUT](https://github.com/bitwes/Gut) in the `demo/` project. GUT is in
 
 **Unit tests** exercise the GDScript API without hardware: async signals, busy guards, mock scan/connect/disconnect, and cached state. They run on any platform where the GDExtension loads.
 
-**Integration tests** hit the real Windows or Linux backend: list adapters, read connectivity, async scan shape, and radio state. They skip on macOS. Scan may **pending** if permissions are missing (see [Permissions](#permissions)).
+**Integration tests** hit the real Windows, Linux, or macOS backend: list adapters, read connectivity, async scan shape, and radio state. Scan may **pending** if permissions are missing (see [Permissions](#permissions)).
 
 **Live tests** connect to a real network named in `.env`, verify association and IP, disconnect once, then reconnect to restore your machine's Wi-Fi. They are destructive-adjacent (brief disconnect) — run only when you intend to test against your own AP.
 

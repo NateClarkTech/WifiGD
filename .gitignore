@@ -13,10 +13,11 @@ demo/addons/WifiGD/bin/*.TMP
 # SCons
 .sconsign.dblite
 
-# godot-cpp build artifacts
+# godot-cpp / native build artifacts
 godot-cpp/bin/
 godot-cpp/gen/
 *.o
+*.os
 *.obj
 *.lib
 *.exp

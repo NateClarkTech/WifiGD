@@ -23,16 +23,38 @@ if [[ -z "${WIFI_SSID:-}" ]]; then
 	exit 1
 fi
 
-if [[ ! -f "demo/addons/WifiGD/bin/libwifigd.linux.template_debug.x86_64.so" ]]; then
-	echo "Building WifiGD debug library..."
-	scons platform=linux -j"$(nproc)"
+GODOT_BIN="${GODOT_BIN:-godot}"
+if ! command -v "$GODOT_BIN" >/dev/null 2>&1; then
+	if [[ -x "/Applications/Godot.app/Contents/MacOS/Godot" ]]; then
+		GODOT_BIN="/Applications/Godot.app/Contents/MacOS/Godot"
+	else
+		echo "Godot executable not found. Set GODOT_BIN or install godot on PATH." >&2
+		exit 1
+	fi
 fi
 
+JOBS="$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)"
+
+case "$(uname -s)" in
+	Linux*)
+		if [[ ! -f "demo/addons/WifiGD/bin/libwifigd.linux.template_debug.x86_64.so" ]]; then
+			echo "Building WifiGD debug library (linux)..."
+			scons platform=linux -j"$JOBS"
+		fi
+		;;
+	Darwin*)
+		if [[ ! -f "demo/addons/WifiGD/bin/libwifigd.macos.template_debug.universal.dylib" ]]; then
+			echo "Building WifiGD debug library (macos)..."
+			scons platform=macos -j"$JOBS"
+		fi
+		;;
+esac
+
 echo "Importing project assets..."
-godot --headless --path demo --import >/dev/null 2>&1 || true
+"$GODOT_BIN" --headless --path demo --import >/dev/null 2>&1 || true
 
 echo "Running real Wi-Fi connect tests for SSID: ${WIFI_SSID}"
-echo "Note: connect may prompt for polkit/sudo approval on Linux."
+echo "Note: connect may prompt for polkit/sudo approval on Linux, or Location/Keychain prompts on macOS."
 echo "Tests avoid disconnecting between cases; connection is restored after the disconnect test."
 
 # Clean up leftover profiles from earlier WifiGD versions before the test run.
@@ -40,9 +62,14 @@ if command -v nmcli >/dev/null 2>&1; then
 	nmcli connection delete "WifiGD Connection" >/dev/null 2>&1 || true
 fi
 
+GUT_CMD="addons/gut/gut_cmdln.gd"
+if [[ ! -f "demo/$GUT_CMD" && -f "demo/addons/gut/addons/gut/gut_cmdln.gd" ]]; then
+	GUT_CMD="addons/gut/addons/gut/gut_cmdln.gd"
+fi
+
 set +e
-godot --headless --path demo \
-	-s addons/gut/gut_cmdln.gd \
+"$GODOT_BIN" --headless --path demo \
+	-s "$GUT_CMD" \
 	-gconfig=res://.gutconfig.json \
 	-gexit \
 	-gdir=res://tests/live/
