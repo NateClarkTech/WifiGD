@@ -21,6 +21,7 @@ if env["platform"] == "windows":
     env.Append(LIBS=["wlanapi", "iphlpapi", "ws2_32", "advapi32"])
 elif env["platform"] == "linux":
     sources.append("src/platform/linux/network_backend_linux.cpp")
+    sources.append("src/platform/linux/nm_event_thread.cpp")
     env.ParseConfig("pkg-config --cflags --libs libnm")
 elif env["platform"] == "macos":
     sources.append("src/platform/macos/network_backend_macos.cpp")

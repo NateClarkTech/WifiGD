@@ -29,4 +29,8 @@ public:
 
 std::unique_ptr<NetworkBackend> create_network_backend();
 
+// GDExtension init runs on Godot's main thread. Linux reads must never block it.
+void capture_godot_main_thread();
+bool is_godot_main_thread();
+
 } // namespace wifigd

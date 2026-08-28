@@ -34,8 +34,10 @@ private:
 	int last_connection_state = 0;
 	bool last_wifi_enabled = false;
 	double connectivity_poll_timer = 0.0;
+	bool connectivity_primed = false;
 
 	static constexpr double CONNECTIVITY_POLL_INTERVAL_SEC = 2.0;
+	static constexpr double CONNECTIVITY_PRIME_INTERVAL_SEC = 0.2;
 
 	static void _scan_native_task(void *p_userdata);
 	static void _connect_native_task(void *p_userdata);

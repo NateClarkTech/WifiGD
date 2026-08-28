@@ -6,6 +6,10 @@
 
 #include <cstdlib>
 
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 #if defined(_WIN32)
 #include "windows/network_backend_windows.h"
 #elif defined(__APPLE__)
@@ -17,6 +21,28 @@
 #endif
 
 namespace wifigd {
+
+#if defined(__linux__)
+namespace {
+pthread_t godot_main_thread;
+bool godot_main_thread_captured = false;
+} // namespace
+#endif
+
+void capture_godot_main_thread() {
+#if defined(__linux__)
+	godot_main_thread = pthread_self();
+	godot_main_thread_captured = true;
+#endif
+}
+
+bool is_godot_main_thread() {
+#if defined(__linux__)
+	return godot_main_thread_captured && pthread_equal(pthread_self(), godot_main_thread) != 0;
+#else
+	return true;
+#endif
+}
 
 namespace {
 

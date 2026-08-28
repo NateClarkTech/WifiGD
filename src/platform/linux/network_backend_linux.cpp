@@ -2,11 +2,14 @@
 
 #include "../../console_log.h"
 
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <NetworkManager.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -19,6 +22,7 @@ constexpr int kConnectTimeoutSec = 30;
 constexpr int kRadioSetTimeoutSec = 30;
 constexpr int kConnectPollIntervalMs = 200;
 constexpr const char *kWifiGdConnectionId = "WifiGD Connection";
+constexpr const char *kNmUnavailable = "NetworkManager is not available.";
 
 godot::String gbytes_to_ssid(GBytes *ssid_bytes) {
 	if (ssid_bytes == nullptr) {
@@ -160,6 +164,10 @@ struct AsyncWaitContext {
 	NMActiveConnection *active = nullptr;
 };
 
+bool is_cancelled(std::atomic<bool> *stopping) {
+	return stopping != nullptr && stopping->load();
+}
+
 bool get_effective_wifi_enabled(NMClient *client) {
 	if (client == nullptr) {
 		return false;
@@ -212,7 +220,7 @@ bool radio_reached_requested_state(NMClient *client, bool enabled) {
 
 godot::String describe_radio_set_failure(NMClient *client, bool enabled) {
 	if (client == nullptr) {
-		return "NetworkManager is not available.";
+		return kNmUnavailable;
 	}
 
 	const NMClientPermissionResult permission =
@@ -227,48 +235,6 @@ godot::String describe_radio_set_failure(NMClient *client, bool enabled) {
 			? "Wi-Fi radio did not turn on in time. Check rfkill or try again."
 			: "Wi-Fi radio did not turn off in time.";
 }
-
-// libnm async D-Bus calls must run on a thread with an acquired GMainContext.
-struct NmThreadSession {
-	GMainContext *context = nullptr;
-	NMClient *client = nullptr;
-	GError *init_error = nullptr;
-
-	NmThreadSession() {
-		context = g_main_context_new();
-		if (context == nullptr) {
-			return;
-		}
-		if (!g_main_context_acquire(context)) {
-			g_main_context_unref(context);
-			context = nullptr;
-			return;
-		}
-		g_main_context_push_thread_default(context);
-		client = nm_client_new(nullptr, &init_error);
-	}
-
-	bool is_ready() const {
-		return context != nullptr && client != nullptr;
-	}
-
-	~NmThreadSession() {
-		if (client != nullptr) {
-			g_object_unref(client);
-			client = nullptr;
-		}
-		if (context != nullptr) {
-			g_main_context_pop_thread_default(context);
-			g_main_context_release(context);
-			g_main_context_unref(context);
-			context = nullptr;
-		}
-		if (init_error != nullptr) {
-			g_error_free(init_error);
-			init_error = nullptr;
-		}
-	}
-};
 
 void activate_ready_cb(GObject *source, GAsyncResult *result, gpointer user_data) {
 	AsyncWaitContext *ctx = static_cast<AsyncWaitContext *>(user_data);
@@ -381,9 +347,16 @@ void pump_main_context(GMainContext *context) {
 	}
 }
 
-bool wait_for_device_disconnected(GMainContext *context, NMDevice *device, int timeout_sec) {
+bool wait_for_device_disconnected(
+		GMainContext *context,
+		NMDevice *device,
+		int timeout_sec,
+		std::atomic<bool> *stopping) {
 	const gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_TIME_SPAN_SECOND;
 	while (g_get_monotonic_time() < deadline) {
+		if (is_cancelled(stopping)) {
+			break;
+		}
 		pump_main_context(context);
 
 		const NMDeviceState state = nm_device_get_state(device);
@@ -401,7 +374,11 @@ bool wait_for_device_disconnected(GMainContext *context, NMDevice *device, int t
 			nm_device_get_state(device) != NM_DEVICE_STATE_ACTIVATED;
 }
 
-bool deactivate_wifi_connection(NMClient *client, GMainContext *context, NMDevice *device) {
+bool deactivate_wifi_connection(
+		NMClient *client,
+		GMainContext *context,
+		NMDevice *device,
+		std::atomic<bool> *stopping) {
 	if (client == nullptr || device == nullptr) {
 		return false;
 	}
@@ -445,30 +422,70 @@ bool deactivate_wifi_connection(NMClient *client, GMainContext *context, NMDevic
 		g_object_unref(remote);
 	}
 
-	return wait_for_device_disconnected(context, device, kConnectTimeoutSec);
+	return wait_for_device_disconnected(context, device, kConnectTimeoutSec, stopping);
 }
 
-bool run_main_loop_until(GMainContext *context, GMainLoop *loop, int timeout_sec) {
-	const gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_TIME_SPAN_SECOND;
-	while (g_main_loop_is_running(loop)) {
-		if (!g_main_context_iteration(context, TRUE)) {
-			break;
-		}
-		if (g_get_monotonic_time() >= deadline) {
-			g_main_loop_quit(loop);
-			return false;
-		}
+struct LoopTimeout {
+	GMainLoop *loop = nullptr;
+	std::atomic<bool> *stopping = nullptr;
+	bool timed_out = false;
+};
+
+gboolean quit_loop_timeout_cb(gpointer user_data) {
+	LoopTimeout *data = static_cast<LoopTimeout *>(user_data);
+	data->timed_out = true;
+	if (data->loop != nullptr) {
+		g_main_loop_quit(data->loop);
 	}
-	return true;
+	return G_SOURCE_REMOVE;
+}
+
+gboolean stopping_poll_cb(gpointer user_data) {
+	LoopTimeout *data = static_cast<LoopTimeout *>(user_data);
+	if (is_cancelled(data->stopping) && data->loop != nullptr) {
+		g_main_loop_quit(data->loop);
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+bool run_main_loop_until(
+		GMainContext *context,
+		GMainLoop *loop,
+		int timeout_sec,
+		std::atomic<bool> *stopping) {
+	LoopTimeout timeout_state;
+	timeout_state.loop = loop;
+	timeout_state.stopping = stopping;
+
+	GSource *timeout_source = g_timeout_source_new_seconds((guint)timeout_sec);
+	g_source_set_callback(timeout_source, quit_loop_timeout_cb, &timeout_state, nullptr);
+	g_source_attach(timeout_source, context);
+
+	GSource *stop_source = g_timeout_source_new((guint)kConnectPollIntervalMs);
+	g_source_set_callback(stop_source, stopping_poll_cb, &timeout_state, nullptr);
+	g_source_attach(stop_source, context);
+
+	g_main_loop_run(loop);
+
+	g_source_destroy(timeout_source);
+	g_source_unref(timeout_source);
+	g_source_destroy(stop_source);
+	g_source_unref(stop_source);
+	return !timeout_state.timed_out && !is_cancelled(stopping);
 }
 
 bool wait_for_wifi_radio_state(
 		GMainContext *context,
 		NMClient *client,
 		bool enabled,
-		int timeout_sec) {
+		int timeout_sec,
+		std::atomic<bool> *stopping) {
 	const gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_TIME_SPAN_SECOND;
 	while (g_get_monotonic_time() < deadline) {
+		if (is_cancelled(stopping)) {
+			break;
+		}
 		pump_main_context(context);
 
 		if (enabled) {
@@ -489,9 +506,14 @@ bool wait_for_wifi_radio_state(
 	return nm_client_wireless_get_enabled(client) == FALSE;
 }
 
-bool set_wifi_enabled_on(NMClient *client, GMainContext *context, bool enabled, godot::String &error_out) {
+bool set_wifi_enabled_on(
+		NMClient *client,
+		GMainContext *context,
+		bool enabled,
+		godot::String &error_out,
+		std::atomic<bool> *stopping) {
 	if (client == nullptr || context == nullptr) {
-		error_out = "NetworkManager is not available.";
+		error_out = kNmUnavailable;
 		return false;
 	}
 
@@ -519,7 +541,7 @@ bool set_wifi_enabled_on(NMClient *client, GMainContext *context, bool enabled, 
 	// when NM applies the change, so we always verify the resulting radio state.
 	nm_client_wireless_set_enabled(client, enabled ? TRUE : FALSE);
 
-	if (wait_for_wifi_radio_state(context, client, enabled, kRadioSetTimeoutSec)) {
+	if (wait_for_wifi_radio_state(context, client, enabled, kRadioSetTimeoutSec, stopping)) {
 		error_out = "";
 		return true;
 	}
@@ -536,7 +558,7 @@ bool set_wifi_enabled_on(NMClient *client, GMainContext *context, bool enabled, 
 
 NMDeviceWifi *resolve_wifi_device_on(NMClient *nm_client, const godot::String &adapter_id, godot::String &error_out) {
 	if (nm_client == nullptr) {
-		error_out = "NetworkManager is not available.";
+		error_out = kNmUnavailable;
 		return nullptr;
 	}
 
@@ -606,9 +628,16 @@ NMRemoteConnection *find_saved_connection_by_ssid(NMClient *nm_client, const god
 	return nullptr;
 }
 
-bool wait_for_device_activated(GMainContext *context, NMDevice *device, int timeout_sec) {
+bool wait_for_device_activated(
+		GMainContext *context,
+		NMDevice *device,
+		int timeout_sec,
+		std::atomic<bool> *stopping) {
 	const gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_TIME_SPAN_SECOND;
 	while (g_get_monotonic_time() < deadline) {
+		if (is_cancelled(stopping)) {
+			return false;
+		}
 		pump_main_context(context);
 
 		const NMDeviceState state = nm_device_get_state(device);
@@ -623,7 +652,11 @@ bool wait_for_device_activated(GMainContext *context, NMDevice *device, int time
 	return false;
 }
 
-bool finish_activate_attempt(AsyncWaitContext &ctx, NMDevice *device, godot::String &error_out) {
+bool finish_activate_attempt(
+		AsyncWaitContext &ctx,
+		NMDevice *device,
+		godot::String &error_out,
+		std::atomic<bool> *stopping) {
 	if (!ctx.success) {
 		log_gerror("Connect to Wi-Fi", ctx.error);
 		error_out = ctx.error != nullptr ? describe_nm_error(ctx.error) : "Connection timed out.";
@@ -643,12 +676,14 @@ bool finish_activate_attempt(AsyncWaitContext &ctx, NMDevice *device, godot::Str
 		ctx.error = nullptr;
 	}
 
-	if (!wait_for_device_activated(ctx.context, device, kConnectTimeoutSec)) {
+	if (!wait_for_device_activated(ctx.context, device, kConnectTimeoutSec, stopping)) {
 		if (ctx.active != nullptr) {
 			g_object_unref(ctx.active);
 			ctx.active = nullptr;
 		}
-		error_out = "Connection timed out before the network became active.";
+		error_out = is_cancelled(stopping)
+				? kNmUnavailable
+				: "Connection timed out before the network became active.";
 		return false;
 	}
 
@@ -754,142 +789,14 @@ WifiNetwork access_point_to_network(NMAccessPoint *ap, NMDeviceWifi *device, NMA
 	return network;
 }
 
-} // namespace
-
-NetworkBackendLinux::NetworkBackendLinux() {
-	GError *error = nullptr;
-	client = nm_client_new(nullptr, &error);
-	if (client == nullptr) {
-		if (error != nullptr) {
-			log_gerror("NetworkManager init", error);
-			last_error = "NetworkManager is not available.";
-			g_error_free(error);
-		} else {
-			last_error = "NetworkManager is not available.";
-		}
-	}
-}
-
-NetworkBackendLinux::~NetworkBackendLinux() {
-	if (client != nullptr) {
-		g_object_unref(client);
-		client = nullptr;
-	}
-}
-
-void NetworkBackendLinux::set_error(const godot::String &message) {
-	last_error = message;
-}
-
-bool NetworkBackendLinux::ensure_nm_available() {
-	if (client == nullptr) {
-		if (last_error.is_empty()) {
-			last_error = "NetworkManager is not available.";
-		}
-		return false;
-	}
-	return true;
-}
-
-NMDeviceWifi *NetworkBackendLinux::resolve_wifi_device(const godot::String &adapter_id) {
-	if (!ensure_nm_available()) {
-		return nullptr;
-	}
-
-	const godot::CharString adapter_utf8 = adapter_id.utf8();
-	const char *iface_filter = adapter_utf8.length() > 0 ? adapter_utf8.get_data() : nullptr;
-
-	if (iface_filter != nullptr) {
-		NMDevice *device = nm_client_get_device_by_iface(client, iface_filter);
-		if (device == nullptr) {
-			set_error(godot::vformat("Wi-Fi adapter '%s' was not found.", adapter_id));
-			return nullptr;
-		}
-		if (!NM_IS_DEVICE_WIFI(device)) {
-			set_error(godot::vformat("Adapter '%s' is not a Wi-Fi device.", adapter_id));
-			return nullptr;
-		}
-		return NM_DEVICE_WIFI(device);
-	}
-
+void collect_network_adapters(NMClient *client, std::vector<NetworkAdapter> &adapters, godot::String &error_out) {
 	const GPtrArray *devices = nm_client_get_devices(client);
 	if (devices == nullptr) {
-		set_error("No network devices found.");
-		return nullptr;
+		error_out = "No network devices found.";
+		return;
 	}
 
-	for (guint i = 0; i < devices->len; i++) {
-		NMDevice *device = static_cast<NMDevice *>(g_ptr_array_index(devices, i));
-		if (device != nullptr && NM_IS_DEVICE_WIFI(device)) {
-			return NM_DEVICE_WIFI(device);
-		}
-	}
-
-	set_error("No Wi-Fi adapter found.");
-	return nullptr;
-}
-
-bool NetworkBackendLinux::is_wifi_enabled() {
-	// Radio toggles run on a dedicated NmThreadSession; read state the same way so
-	// we don't return a stale wireless-enabled value from the long-lived client.
-	NmThreadSession session;
-	if (!session.is_ready()) {
-		if (!ensure_nm_available()) {
-			return false;
-		}
-		last_error = "";
-		return get_effective_wifi_enabled(client);
-	}
-	pump_main_context(session.context);
-	last_error = "";
-	return get_effective_wifi_enabled(session.client);
-}
-
-bool NetworkBackendLinux::set_wifi_enabled(bool enabled) {
-	NmThreadSession session;
-	if (!session.is_ready()) {
-		log_gerror("NetworkManager init", session.init_error);
-		set_error("NetworkManager is not available.");
-		return false;
-	}
-
-	godot::String error;
-	if (!set_wifi_enabled_on(session.client, session.context, enabled, error)) {
-		set_error(error);
-		return false;
-	}
-
-	last_error = "";
-	return true;
-}
-
-WifiRadioState NetworkBackendLinux::get_wifi_radio_state() {
-	NmThreadSession session;
-	if (!session.is_ready()) {
-		if (!ensure_nm_available()) {
-			return WifiRadioState();
-		}
-		last_error = "";
-		return read_wifi_radio_state(client);
-	}
-	pump_main_context(session.context);
-	last_error = "";
-	return read_wifi_radio_state(session.client);
-}
-
-std::vector<NetworkAdapter> NetworkBackendLinux::get_network_adapters() {
-	std::vector<NetworkAdapter> adapters;
-	if (!ensure_nm_available()) {
-		return adapters;
-	}
-
-	const GPtrArray *devices = nm_client_get_devices(client);
-	if (devices == nullptr) {
-		set_error("No network devices found.");
-		return adapters;
-	}
-
-	last_error = "";
+	error_out = "";
 	for (guint i = 0; i < devices->len; i++) {
 		NMDevice *device = static_cast<NMDevice *>(g_ptr_array_index(devices, i));
 		if (device == nullptr) {
@@ -931,20 +838,16 @@ std::vector<NetworkAdapter> NetworkBackendLinux::get_network_adapters() {
 	}
 
 	if (adapters.empty()) {
-		set_error("No network adapters found.");
+		error_out = "No network adapters found.";
 	}
-
-	return adapters;
 }
 
-ConnectivityInfo NetworkBackendLinux::get_connectivity_info() {
+ConnectivityInfo collect_connectivity_info(NMClient *client, godot::String &error_out) {
 	ConnectivityInfo info;
-	if (!ensure_nm_available()) {
-		return info;
-	}
-
-	NMDeviceWifi *wifi = resolve_wifi_device("");
+	godot::String resolve_error;
+	NMDeviceWifi *wifi = resolve_wifi_device_on(client, "", resolve_error);
 	if (wifi == nullptr) {
+		error_out = resolve_error;
 		return info;
 	}
 
@@ -955,65 +858,245 @@ ConnectivityInfo NetworkBackendLinux::get_connectivity_info() {
 	info.connected_ssid = active_ssid_for_device(device);
 	fill_ip_info_from_device(device, info.local_ip, info.gateway, info.dns_primary);
 	info.has_internet = info.is_wifi_connected && !info.local_ip.is_empty();
-	last_error = "";
+	error_out = "";
 	return info;
+}
+
+} // namespace
+
+void NetworkBackendLinux::start_nm_thread() {
+	if (nm_thread) {
+		return;
+	}
+	nm_thread = std::make_unique<NmEventThread>([this](NMClient *client, GMainContext *context) {
+		on_nm_client_ready(client, context);
+	});
+}
+
+NetworkBackendLinux::NetworkBackendLinux() {
+	ctor_thread = pthread_self();
+	// Autoloads are constructed while the editor starts. Opening a GLib/NM
+	// session on that path deadlocks Godot's main thread (splash/OpenGL print,
+	// then silence). Defer until a real NM operation, or until we are the
+	// running game (not the editor).
+	godot::Engine *engine = godot::Engine::get_singleton();
+	if (engine != nullptr && engine->is_editor_hint()) {
+		return;
+	}
+	start_nm_thread();
+}
+
+NetworkBackendLinux::~NetworkBackendLinux() = default;
+
+bool NetworkBackendLinux::on_ctor_thread() const {
+	return pthread_equal(pthread_self(), ctor_thread) != 0;
+}
+
+NetworkBackendLinux::Snapshot NetworkBackendLinux::copy_snapshot(bool wait_for_ready) const {
+	std::unique_lock<std::mutex> lock(snapshot_mutex);
+	(void)wait_for_ready;
+	return snapshot;
+}
+
+void NetworkBackendLinux::on_nm_notify_cb(GObject *object, GParamSpec *pspec, gpointer user_data) {
+	(void)object;
+	(void)pspec;
+	static_cast<NetworkBackendLinux *>(user_data)->refresh_snapshot();
+}
+
+void NetworkBackendLinux::on_nm_device_cb(NMClient *client, NMDevice *device, gpointer user_data) {
+	(void)client;
+	(void)device;
+	static_cast<NetworkBackendLinux *>(user_data)->refresh_snapshot();
+}
+
+gboolean NetworkBackendLinux::refresh_timeout_cb(gpointer user_data) {
+	static_cast<NetworkBackendLinux *>(user_data)->refresh_snapshot();
+	return G_SOURCE_CONTINUE;
+}
+
+void NetworkBackendLinux::on_nm_client_ready(NMClient *client, GMainContext *context) {
+	nm_client = client;
+	nm_context = context;
+	if (client != nullptr) {
+		g_signal_connect(client, "notify::wireless-enabled", G_CALLBACK(on_nm_notify_cb), this);
+		g_signal_connect(client, "notify::wireless-hardware-enabled", G_CALLBACK(on_nm_notify_cb), this);
+		g_signal_connect(client, "device-added", G_CALLBACK(on_nm_device_cb), this);
+		g_signal_connect(client, "device-removed", G_CALLBACK(on_nm_device_cb), this);
+
+		GSource *refresh_source = g_timeout_source_new(500);
+		g_source_set_callback(refresh_source, refresh_timeout_cb, this, nullptr);
+		g_source_attach(refresh_source, context);
+		g_source_unref(refresh_source);
+	}
+	refresh_snapshot();
+}
+
+void NetworkBackendLinux::refresh_snapshot() {
+	Snapshot next;
+	next.ready = true;
+	if (nm_client == nullptr) {
+		next.error = kNmUnavailable;
+	} else {
+		pump_main_context(nm_context);
+		next.wifi_enabled = get_effective_wifi_enabled(nm_client);
+		next.radio = read_wifi_radio_state(nm_client);
+		godot::String conn_error;
+		next.connectivity = collect_connectivity_info(nm_client, conn_error);
+		godot::String adapter_error;
+		collect_network_adapters(nm_client, next.adapters, adapter_error);
+		if (!next.adapters.empty()) {
+			next.error = "";
+		} else if (!adapter_error.is_empty()) {
+			next.error = adapter_error;
+		} else {
+			next.error = conn_error;
+		}
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(snapshot_mutex);
+		snapshot = std::move(next);
+	}
+	snapshot_cv.notify_all();
+}
+
+void NetworkBackendLinux::set_error(const godot::String &message) {
+	last_error = message;
+}
+
+bool NetworkBackendLinux::run_on_nm(const NmEventThread::Work &work, bool wait_for_client) {
+	start_nm_thread();
+	if (!nm_thread) {
+		set_error(kNmUnavailable);
+		return false;
+	}
+	if (!nm_thread->invoke(work, wait_for_client)) {
+		if (last_error.is_empty()) {
+			const godot::String init_error = nm_thread->get_init_error();
+			set_error(init_error.is_empty() ? godot::String(kNmUnavailable) : init_error);
+		}
+		return false;
+	}
+	return true;
+}
+
+bool NetworkBackendLinux::is_wifi_enabled() {
+	const Snapshot snap = copy_snapshot(true);
+	last_error = snap.error;
+	return snap.wifi_enabled;
+}
+
+bool NetworkBackendLinux::set_wifi_enabled(bool enabled) {
+	bool result = false;
+	std::atomic<bool> *stopping = nm_thread ? nm_thread->stopping_flag() : nullptr;
+	const bool ok = run_on_nm([&](NMClient *client, GMainContext *context) {
+		if (client == nullptr) {
+			set_error(kNmUnavailable);
+			result = false;
+			return;
+		}
+
+		godot::String error;
+		if (!set_wifi_enabled_on(client, context, enabled, error, stopping)) {
+			set_error(error);
+			result = false;
+		} else {
+			last_error = "";
+			result = true;
+		}
+		refresh_snapshot();
+	});
+	return ok && result;
+}
+
+WifiRadioState NetworkBackendLinux::get_wifi_radio_state() {
+	const Snapshot snap = copy_snapshot(true);
+	last_error = snap.error;
+	return snap.radio;
+}
+
+std::vector<NetworkAdapter> NetworkBackendLinux::get_network_adapters() {
+	const Snapshot snap = copy_snapshot(true);
+	last_error = snap.error;
+	return snap.adapters;
+}
+
+ConnectivityInfo NetworkBackendLinux::get_connectivity_info() {
+	const Snapshot snap = copy_snapshot(true);
+	last_error = snap.error;
+	return snap.connectivity;
 }
 
 std::vector<WifiNetwork> NetworkBackendLinux::scan_wifi_networks(const godot::String &adapter_id) {
 	std::vector<WifiNetwork> networks;
-	if (!ensure_nm_available()) {
-		return networks;
-	}
-
-	NMDeviceWifi *wifi = resolve_wifi_device(adapter_id);
-	if (wifi == nullptr) {
-		return networks;
-	}
-
-	if (!nm_client_wireless_get_enabled(client)) {
-		set_error("Wi-Fi radio is disabled.");
-		return networks;
-	}
-
-	GError *scan_error = nullptr;
-	const gboolean scan_ok = nm_device_wifi_request_scan(wifi, nullptr, &scan_error);
-	if (!scan_ok) {
-		log_gerror("Wi-Fi scan", scan_error);
-		set_error(scan_error != nullptr ? describe_nm_error(scan_error) : "Wi-Fi scan failed.");
-		if (scan_error != nullptr) {
-			g_error_free(scan_error);
+	std::atomic<bool> *stopping = nm_thread ? nm_thread->stopping_flag() : nullptr;
+	(void)run_on_nm([&](NMClient *client, GMainContext *context) {
+		if (client == nullptr) {
+			set_error(kNmUnavailable);
+			return;
 		}
-		return networks;
-	}
+		pump_main_context(context);
 
-	g_usleep(1500 * 1000);
-
-	const GPtrArray *access_points = nm_device_wifi_get_access_points(wifi);
-	NMAccessPoint *active_ap = nm_device_wifi_get_active_access_point(wifi);
-	if (access_points == nullptr || access_points->len == 0) {
-		set_error("No Wi-Fi networks found.");
-		return networks;
-	}
-
-	last_error = "";
-	networks.reserve(access_points->len);
-	for (guint i = 0; i < access_points->len; i++) {
-		NMAccessPoint *ap = static_cast<NMAccessPoint *>(g_ptr_array_index(access_points, i));
-		WifiNetwork network = access_point_to_network(ap, wifi, active_ap);
-		if (network.ssid.is_empty()) {
-			continue;
+		if (nm_client_wireless_get_enabled(client) == FALSE) {
+			set_error("Wi-Fi radio is disabled.");
+			return;
 		}
-		networks.push_back(network);
-	}
 
-	std::sort(networks.begin(), networks.end(), [](const WifiNetwork &a, const WifiNetwork &b) {
-		return a.signal_strength > b.signal_strength;
+		godot::String resolve_error;
+		NMDeviceWifi *wifi = resolve_wifi_device_on(client, adapter_id, resolve_error);
+		if (wifi == nullptr) {
+			set_error(resolve_error.is_empty() ? godot::String("No Wi-Fi adapter found.") : resolve_error);
+			return;
+		}
+
+		GError *scan_error = nullptr;
+		const gboolean scan_ok = nm_device_wifi_request_scan(wifi, nullptr, &scan_error);
+		if (!scan_ok) {
+			log_gerror("Wi-Fi scan", scan_error);
+			set_error(scan_error != nullptr ? describe_nm_error(scan_error) : "Wi-Fi scan failed.");
+			if (scan_error != nullptr) {
+				g_error_free(scan_error);
+			}
+			return;
+		}
+
+		for (int i = 0; i < kScanTimeoutSec; i++) {
+			if (is_cancelled(stopping)) {
+				set_error(kNmUnavailable);
+				return;
+			}
+			pump_main_context(context);
+			g_usleep(100 * 1000);
+		}
+		pump_main_context(context);
+
+		const GPtrArray *access_points = nm_device_wifi_get_access_points(wifi);
+		NMAccessPoint *active_ap = nm_device_wifi_get_active_access_point(wifi);
+		if (access_points == nullptr || access_points->len == 0) {
+			set_error("No Wi-Fi networks found.");
+			return;
+		}
+
+		last_error = "";
+		networks.reserve(access_points->len);
+		for (guint i = 0; i < access_points->len; i++) {
+			NMAccessPoint *ap = static_cast<NMAccessPoint *>(g_ptr_array_index(access_points, i));
+			WifiNetwork network = access_point_to_network(ap, wifi, active_ap);
+			if (network.ssid.is_empty()) {
+				continue;
+			}
+			networks.push_back(network);
+		}
+
+		std::sort(networks.begin(), networks.end(), [](const WifiNetwork &a, const WifiNetwork &b) {
+			return a.signal_strength > b.signal_strength;
+		});
+
+		if (networks.empty()) {
+			set_error("No Wi-Fi networks found.");
+		}
 	});
-
-	if (networks.empty()) {
-		set_error("No Wi-Fi networks found.");
-	}
-
 	return networks;
 }
 
@@ -1026,161 +1109,169 @@ bool NetworkBackendLinux::connect_to_wifi(
 		return false;
 	}
 
-	// Fast path: already on the requested network (avoids needless disconnect/reconnect).
-	{
-		godot::String quick_error;
-		NmThreadSession quick_session;
-		if (quick_session.is_ready()) {
-			NMDeviceWifi *wifi = resolve_wifi_device_on(quick_session.client, adapter_id, quick_error);
-			if (wifi != nullptr) {
-				NMDevice *device = NM_DEVICE(wifi);
-				if (nm_device_get_state(device) == NM_DEVICE_STATE_ACTIVATED &&
-						active_ssid_for_device(device) == ssid) {
-					last_error = "";
-					return true;
-				}
-			}
+	bool result = false;
+	std::atomic<bool> *stopping = nm_thread ? nm_thread->stopping_flag() : nullptr;
+	const bool ok = run_on_nm([&](NMClient *client, GMainContext *context) {
+		if (client == nullptr) {
+			set_error(kNmUnavailable);
+			result = false;
+			return;
 		}
-	}
 
-	NmThreadSession session;
-	if (!session.is_ready()) {
-		log_gerror("NetworkManager init", session.init_error);
-		set_error("NetworkManager is not available.");
-		return false;
-	}
+		godot::String resolve_error;
+		NMDeviceWifi *wifi = resolve_wifi_device_on(client, adapter_id, resolve_error);
+		if (wifi == nullptr) {
+			set_error(resolve_error);
+			result = false;
+			return;
+		}
 
-	godot::String resolve_error;
-	NMDeviceWifi *wifi = resolve_wifi_device_on(session.client, adapter_id, resolve_error);
-	if (wifi == nullptr) {
-		set_error(resolve_error);
-		return false;
-	}
+		NMDevice *device = NM_DEVICE(wifi);
+		if (nm_device_get_state(device) == NM_DEVICE_STATE_ACTIVATED &&
+				active_ssid_for_device(device) == ssid) {
+			last_error = "";
+			result = true;
+			return;
+		}
 
-	NMDevice *device = NM_DEVICE(wifi);
-	AsyncWaitContext ctx;
-	ctx.context = session.context;
-	ctx.loop = g_main_loop_new(session.context, FALSE);
+		AsyncWaitContext ctx;
+		ctx.context = context;
+		ctx.loop = g_main_loop_new(context, FALSE);
 
-	NMRemoteConnection *saved = find_saved_connection_by_ssid(session.client, ssid);
-	if (saved != nullptr) {
-		nm_client_activate_connection_async(
-				session.client,
-				NM_CONNECTION(saved),
-				device,
-				nullptr,
-				nullptr,
-				activate_existing_ready_cb,
-				&ctx);
-		run_main_loop_until(session.context, ctx.loop, kConnectTimeoutSec);
-		g_object_unref(saved);
-	} else {
-		const godot::CharString ssid_utf8 = ssid.utf8();
-		const godot::CharString password_utf8 = password.utf8();
+		NMRemoteConnection *saved = find_saved_connection_by_ssid(client, ssid);
+		if (saved != nullptr) {
+			nm_client_activate_connection_async(
+					client,
+					NM_CONNECTION(saved),
+					device,
+					nullptr,
+					nullptr,
+					activate_existing_ready_cb,
+					&ctx);
+			run_main_loop_until(context, ctx.loop, kConnectTimeoutSec, stopping);
+			g_object_unref(saved);
+		} else {
+			const godot::CharString ssid_utf8 = ssid.utf8();
+			const godot::CharString password_utf8 = password.utf8();
 
-		NMConnection *connection = nm_simple_connection_new();
+			NMConnection *connection = nm_simple_connection_new();
 
-		NMSettingConnection *setting_connection = NM_SETTING_CONNECTION(nm_setting_connection_new());
-		g_object_set(
-				G_OBJECT(setting_connection),
-				NM_SETTING_CONNECTION_ID,
-				ssid_utf8.get_data(),
-				NM_SETTING_CONNECTION_TYPE,
-				"802-11-wireless",
-				NM_SETTING_CONNECTION_AUTOCONNECT,
-				FALSE,
-				nullptr);
-		nm_connection_add_setting(connection, NM_SETTING(setting_connection));
-
-		GBytes *ssid_bytes = g_bytes_new(ssid_utf8.get_data(), ssid_utf8.length());
-		NMSettingWireless *setting_wireless = NM_SETTING_WIRELESS(nm_setting_wireless_new());
-		g_object_set(
-				G_OBJECT(setting_wireless),
-				NM_SETTING_WIRELESS_SSID,
-				ssid_bytes,
-				NM_SETTING_WIRELESS_MODE,
-				"infrastructure",
-				nullptr);
-		g_bytes_unref(ssid_bytes);
-		nm_connection_add_setting(connection, NM_SETTING(setting_wireless));
-
-		NMSettingIP4Config *setting_ip4 = NM_SETTING_IP4_CONFIG(nm_setting_ip4_config_new());
-		g_object_set(G_OBJECT(setting_ip4), NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP4_CONFIG_METHOD_AUTO, nullptr);
-		nm_connection_add_setting(connection, NM_SETTING(setting_ip4));
-
-		NMSettingIP6Config *setting_ip6 = NM_SETTING_IP6_CONFIG(nm_setting_ip6_config_new());
-		g_object_set(G_OBJECT(setting_ip6), NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP6_CONFIG_METHOD_AUTO, nullptr);
-		nm_connection_add_setting(connection, NM_SETTING(setting_ip6));
-
-		if (!password.is_empty()) {
-			NMSettingWirelessSecurity *setting_security =
-					NM_SETTING_WIRELESS_SECURITY(nm_setting_wireless_security_new());
+			NMSettingConnection *setting_connection = NM_SETTING_CONNECTION(nm_setting_connection_new());
 			g_object_set(
-					G_OBJECT(setting_security),
-					NM_SETTING_WIRELESS_SECURITY_KEY_MGMT,
-					"wpa-psk",
-					NM_SETTING_WIRELESS_SECURITY_PSK,
-					password_utf8.get_data(),
+					G_OBJECT(setting_connection),
+					NM_SETTING_CONNECTION_ID,
+					ssid_utf8.get_data(),
+					NM_SETTING_CONNECTION_TYPE,
+					"802-11-wireless",
+					NM_SETTING_CONNECTION_AUTOCONNECT,
+					FALSE,
 					nullptr);
-			nm_connection_add_setting(connection, NM_SETTING(setting_security));
+			nm_connection_add_setting(connection, NM_SETTING(setting_connection));
+
+			GBytes *ssid_bytes = g_bytes_new(ssid_utf8.get_data(), ssid_utf8.length());
+			NMSettingWireless *setting_wireless = NM_SETTING_WIRELESS(nm_setting_wireless_new());
+			g_object_set(
+					G_OBJECT(setting_wireless),
+					NM_SETTING_WIRELESS_SSID,
+					ssid_bytes,
+					NM_SETTING_WIRELESS_MODE,
+					"infrastructure",
+					nullptr);
+			g_bytes_unref(ssid_bytes);
+			nm_connection_add_setting(connection, NM_SETTING(setting_wireless));
+
+			NMSettingIP4Config *setting_ip4 = NM_SETTING_IP4_CONFIG(nm_setting_ip4_config_new());
+			g_object_set(G_OBJECT(setting_ip4), NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP4_CONFIG_METHOD_AUTO, nullptr);
+			nm_connection_add_setting(connection, NM_SETTING(setting_ip4));
+
+			NMSettingIP6Config *setting_ip6 = NM_SETTING_IP6_CONFIG(nm_setting_ip6_config_new());
+			g_object_set(G_OBJECT(setting_ip6), NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP6_CONFIG_METHOD_AUTO, nullptr);
+			nm_connection_add_setting(connection, NM_SETTING(setting_ip6));
+
+			if (!password.is_empty()) {
+				NMSettingWirelessSecurity *setting_security =
+						NM_SETTING_WIRELESS_SECURITY(nm_setting_wireless_security_new());
+				g_object_set(
+						G_OBJECT(setting_security),
+						NM_SETTING_WIRELESS_SECURITY_KEY_MGMT,
+						"wpa-psk",
+						NM_SETTING_WIRELESS_SECURITY_PSK,
+						password_utf8.get_data(),
+						nullptr);
+				nm_connection_add_setting(connection, NM_SETTING(setting_security));
+			}
+
+			// Temporary profiles are removed automatically when deactivated (no "WifiGD Connection" left behind).
+			GVariant *options = g_variant_new_parsed("@a{sv} { 'persist': <'temporary'> }");
+			nm_client_add_and_activate_connection2(
+					client,
+					connection,
+					device,
+					nullptr,
+					options,
+					nullptr,
+					activate_ready_cb,
+					&ctx);
+			g_variant_unref(options);
+			run_main_loop_until(context, ctx.loop, kConnectTimeoutSec, stopping);
+			g_object_unref(connection);
 		}
 
-		// Temporary profiles are removed automatically when deactivated (no "WifiGD Connection" left behind).
-		GVariant *options = g_variant_new_parsed("@a{sv} { 'persist': <'temporary'> }");
-		nm_client_add_and_activate_connection2(
-				session.client,
-				connection,
-				device,
-				nullptr,
-				options,
-				nullptr,
-				activate_ready_cb,
-				&ctx);
-		g_variant_unref(options);
-		run_main_loop_until(session.context, ctx.loop, kConnectTimeoutSec);
-		g_object_unref(connection);
-	}
+		g_main_loop_unref(ctx.loop);
+		ctx.loop = nullptr;
 
-	g_main_loop_unref(ctx.loop);
-	ctx.loop = nullptr;
+		godot::String connect_error;
+		if (!finish_activate_attempt(ctx, device, connect_error, stopping)) {
+			set_error(connect_error);
+			result = false;
+			return;
+		}
 
-	godot::String connect_error;
-	if (!finish_activate_attempt(ctx, device, connect_error)) {
-		set_error(connect_error);
-		return false;
-	}
-
-	last_error = "";
-	return true;
+		last_error = "";
+		result = true;
+		refresh_snapshot();
+	});
+	return ok && result;
 }
 
 bool NetworkBackendLinux::disconnect_from_wifi(const godot::String &adapter_id) {
-	NmThreadSession session;
-	if (!session.is_ready()) {
-		log_gerror("NetworkManager init", session.init_error);
-		set_error("NetworkManager is not available.");
-		return false;
-	}
+	bool result = false;
+	std::atomic<bool> *stopping = nm_thread ? nm_thread->stopping_flag() : nullptr;
+	const bool ok = run_on_nm([&](NMClient *client, GMainContext *context) {
+		if (client == nullptr) {
+			set_error(kNmUnavailable);
+			result = false;
+			return;
+		}
 
-	godot::String resolve_error;
-	NMDeviceWifi *wifi = resolve_wifi_device_on(session.client, adapter_id, resolve_error);
-	if (wifi == nullptr) {
-		set_error(resolve_error);
-		return false;
-	}
+		godot::String resolve_error;
+		NMDeviceWifi *wifi = resolve_wifi_device_on(client, adapter_id, resolve_error);
+		if (wifi == nullptr) {
+			set_error(resolve_error);
+			result = false;
+			return;
+		}
 
-	if (!deactivate_wifi_connection(session.client, session.context, NM_DEVICE(wifi))) {
-		set_error("Failed to disconnect from Wi-Fi.");
-		return false;
-	}
+		if (!deactivate_wifi_connection(client, context, NM_DEVICE(wifi), stopping)) {
+			set_error("Failed to disconnect from Wi-Fi.");
+			result = false;
+			return;
+		}
 
-	delete_wifigd_saved_connections(session.client);
-	last_error = "";
-	return true;
+		delete_wifigd_saved_connections(client);
+		last_error = "";
+		result = true;
+		refresh_snapshot();
+	});
+	return ok && result;
 }
 
 godot::String NetworkBackendLinux::get_last_error() const {
-	return last_error;
+	if (!last_error.is_empty()) {
+		return last_error;
+	}
+	std::lock_guard<std::mutex> lock(snapshot_mutex);
+	return snapshot.error;
 }
 
 } // namespace wifigd

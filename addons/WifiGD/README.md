@@ -15,7 +15,7 @@ Cross-platform Wi-Fi scan, connect, disconnect, radio toggle, and connectivity m
 ## Supported platforms
 
 - **Windows 10/11** (x86_64) — supported (WLAN API; Location services required for scan)
-- **Linux** (x86_64) — supported (NetworkManager / libnm; polkit for connect/radio — use `get_wifi_radio_state()` and `set_wifi_enabled_async()`; Godot does not show polkit dialogs)
+- **Linux** (x86_64) — supported (NetworkManager / libnm on a dedicated GLib thread; constructing `WifiManager` does not abort if NM is unavailable; polkit for connect/radio — use `get_wifi_radio_state()` and `set_wifi_enabled_async()`; Godot does not show polkit dialogs)
 - **macOS** — not implemented yet
 
 ## License

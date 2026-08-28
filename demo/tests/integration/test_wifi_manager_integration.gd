@@ -13,6 +13,11 @@ func before_each() -> void:
 	_wifi = WifiManager.new()
 	add_child_autofree(_wifi)
 	await get_tree().process_frame
+	# Linux NMClient is created asynchronously; yield until the snapshot is filled.
+	var waited := 0.0
+	while _wifi.get_network_adapters().is_empty() and waited < 5.0:
+		await wait_seconds(0.1)
+		waited += 0.1
 
 
 func test_real_get_network_adapters_returns_wifi_adapter() -> void:

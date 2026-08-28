@@ -1,5 +1,6 @@
 #include "register_types.h"
 
+#include "platform/network_backend.h"
 #include "wifi_manager.h"
 
 #include <godot_cpp/godot.hpp>
@@ -10,6 +11,7 @@ void initialize_wifigd_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
+	wifigd::capture_godot_main_thread();
 	GDREGISTER_CLASS(WifiManager);
 }
 

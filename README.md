@@ -119,7 +119,7 @@ Platform backend status for each method. **Working** means the OS action reliabl
 
 **Windows notes:** Uses the Native Wi-Fi API (`wlanapi`). Scan waits for `wlan_notification_acm_scan_complete`; connect waits for `wlan_notification_acm_connection_complete`. Requires [Location permission](#permissions) for active scans. `set_wifi_enabled` may require running as administrator.
 
-**Linux notes:** Requires NetworkManager (libnm). Connect, disconnect, and radio toggle are gated by [polkit](#permissions). Radio toggle uses NetworkManager `WirelessEnabled` via libnm. Open and WPA2-PSK networks supported. IWD-only or ConnMan setups are not supported. Use `get_wifi_radio_state()` to inspect `permission` (`yes`, `auth`, `no`) before offering a radio switch in UI.
+**Linux notes:** Requires NetworkManager (libnm). WifiGD owns **one** dedicated GLib thread with a single `GMainContext` and creates `NMClient` asynchronously (`nm_client_new_async`) — it never uses blocking `nm_client_new()` / `g_initable_new()`. Constructing `WifiManager` (including as an autoload) does **not** block on D-Bus and does **not** abort the process if NetworkManager is down, D-Bus is missing, or the session is iwd-only; methods return “NetworkManager is not available.” All scan/connect/disconnect/radio/adapter/connectivity calls hop onto that thread. At backend start the process **soft** `RLIMIT_NOFILE` is raised toward the hard limit (systemd often leaves soft=1024) so GLib wakeup pipes are less likely to fail under Godot + Vulkan + PipeWire FD pressure. Connect, disconnect, and radio toggle are gated by [polkit](#permissions). Radio toggle uses NetworkManager `WirelessEnabled` via libnm. Open and WPA2-PSK networks supported. IWD-only or ConnMan setups are not supported. Use `get_wifi_radio_state()` to inspect `permission` (`yes`, `auth`, `no`) before offering a radio switch in UI.
 
 **macOS notes:** Backend in `src/platform/macos/` is a stub.
 
@@ -149,6 +149,7 @@ Microsoft documents this behavior in [Changes to API behavior for Wi-Fi access a
 | **No polkit popup in Godot** | Polkit prompts need a running **polkit authentication agent** (desktop environments usually start one). **Godot does not show polkit dialogs.** If `permission` is `auth` but no agent is present, `set_wifi_enabled` / `set_wifi_enabled_async` fail with a permission-denied style message and the radio does not change — even though the same user might succeed from a desktop tray or `pkexec`. Run Godot from a full desktop session, configure passwordless polkit rules for your user, or test radio toggle with `sudo` / elevated privileges. |
 | **Equivalent to Windows Location** | There is no separate “location” toggle for Wi-Fi scan on Linux. Access is governed by NetworkManager + polkit (e.g. `org.freedesktop.NetworkManager.wifi.share.open`, `org.freedesktop.NetworkManager.network-control`). Ensure your user can modify connections (`nmcli` works without sudo on your machine). |
 | **Headless / CI** | Run tests as a user with passwordless polkit rules for NetworkManager, use `sudo` for live radio tests, or expect radio/connect tests to **pending** / fail when authorization is denied. |
+| **File descriptors** | WifiGD raises this process’s soft `RLIMIT_NOFILE` toward the hard limit when the Linux backend starts. This is a safety net; the real fix is one long-lived NM session instead of a new `GMainContext` per call. |
 
 ### macOS
 
@@ -353,7 +354,8 @@ Live suite is **not** included in `demo/.gutconfig.json` (which only lists `unit
 - [ ] macOS CoreWLAN backend
 - [ ] Platform capability probe (`get_platform_capabilities()`)
 - [ ] Saved networks / forget profile
-- [ ] libnm event thread (replace connectivity polling)
+- [x] libnm event thread (one GLib thread, async `NMClient`, no per-call context)
+- [ ] Replace connectivity polling with libnm signals
 
 ### Later
 

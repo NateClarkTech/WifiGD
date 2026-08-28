@@ -76,7 +76,10 @@ WifiManager::WifiManager() {
 	backend = wifigd::create_network_backend();
 }
 
-WifiManager::~WifiManager() = default;
+WifiManager::~WifiManager() {
+	std::lock_guard<std::mutex> lock(backend_mutex);
+	backend.reset();
+}
 
 void WifiManager::_ready() {
 	set_process(true);
@@ -89,9 +92,13 @@ void WifiManager::_exit_tree() {
 
 void WifiManager::_process(double delta) {
 	connectivity_poll_timer += delta;
-	if (connectivity_poll_timer >= CONNECTIVITY_POLL_INTERVAL_SEC) {
+	const double interval = connectivity_primed ? CONNECTIVITY_POLL_INTERVAL_SEC : CONNECTIVITY_PRIME_INTERVAL_SEC;
+	if (connectivity_poll_timer >= interval) {
 		connectivity_poll_timer = 0.0;
 		_poll_connectivity();
+		if (!cached_connectivity.is_empty()) {
+			connectivity_primed = true;
+		}
 	}
 }
 
