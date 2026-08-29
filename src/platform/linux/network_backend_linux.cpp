@@ -286,7 +286,7 @@ void delete_wifigd_saved_connections(NMClient *client) {
 		return;
 	}
 
-	// Remove legacy profiles created before we switched to temporary/in-memory IDs.
+	// Remove leftover "WifiGD Connection" profiles from older WifiGD versions.
 	for (int attempt = 0; attempt < 8; attempt++) {
 		NMRemoteConnection *remote = nm_client_get_connection_by_id(client, kWifiGdConnectionId);
 		if (remote == nullptr) {
@@ -1201,8 +1201,9 @@ bool NetworkBackendLinux::connect_to_wifi(
 				nm_connection_add_setting(connection, NM_SETTING(setting_security));
 			}
 
-			// Temporary profiles are removed automatically when deactivated (no "WifiGD Connection" left behind).
-			GVariant *options = g_variant_new_parsed("@a{sv} { 'persist': <'temporary'> }");
+			// persist must be disk|memory|volatile. disk: save the profile so NM can
+			// reconnect later (password stored in /etc/NetworkManager/system-connections/).
+			GVariant *options = g_variant_new_parsed("@a{sv} { 'persist': <'disk'> }");
 			nm_client_add_and_activate_connection2(
 					client,
 					connection,
